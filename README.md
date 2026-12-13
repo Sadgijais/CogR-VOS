@@ -4,15 +4,36 @@
 
 A training-free system that keeps track of *who the target is* across a video, notices when tracking stops being trustworthy, and calls an expensive reasoning model only at those moments.
 
+> **Direction (since early Nov 2026):** this repository is now reported as an **empirical analysis of failure propagation** in training-free R-VOS, not as a claim of a new winning method. See "Direction and takeaways" below. Every number is on a selected subset from a single run.
+>
 > Status: V0 baseline complete (J&F 50.48). V1 (Semantic-Temporal Target Memory) complete (J&F 50.97, a no-regression result). V2 (Tracklet Coherence Score) complete (passive 50.97, gated 50.40 is a negative result). V3 (event-driven VLM) built and run once with a real VLM (J&F 50.58): no accuracy gain on Ref-DAVIS17, about 52x fewer VLM calls than every-frame. V4 (memory-grounded re-identification) is complete and was run on all 30 videos: V4-memory 50.87 and V4-vlm 50.86 J&F, no gain over V2 on Ref-DAVIS17 (it has only 4 vanishing targets); a post-hoc margin gate gave 50.90. See the V4 section below. Task 6 (MeViS and Long-RVOS subsets, candidate-selection arms, failure and cost analysis) is run and analysed; the main finding is that most failures start at frame-0 grounding, and memory, TCS and re-ID gave no J&F gain on those subsets. See the Task 6 section below.
 
 ---
+
+## Direction and takeaways
+
+The system below (V0 to V4) was built to test whether identity memory, a trust score, event-driven reasoning and re-identification help a frozen Grounding-DINO + SAM 2 pipeline. On the subsets we ran, they did not give a proven accuracy gain, and the analysis points to where the loss actually is. Three takeaways:
+
+1. **Initial grounding is the dominant failure point.** 127 of 191 visible MeViS sentences (66.5%) are already failing at frame 0, and a wrong start stayed wrong in 118 of 119 cases; on Long-RVOS 21 of 29 fail from the first frame.
+2. **The correct target is often among the candidates but hard to select.** Right box in the top-5 pool: 82.7% (MeViS) and 86.2% (Long-RVOS); ranked first: 37.7% and 27.6%. The ground-truth-box start (a diagnostic ceiling, not method performance) gives 64.29 and 61.15 J&F against 26.88 and 30.38. No selection arm recovered more than about 24% of that gap, and no paired interval excludes zero.
+3. **Downstream memory, coherence, reasoning and recovery did not repair a wrong initial anchor.** Event-driven VLM use gave an efficiency benefit (76 against 3,923 queries on Ref-DAVIS17) at about the same J&F, not an accuracy gain.
+
+What is **not** claimed: significance, state of the art, that the trust score predicts failure, that the VLM is accurate, validated manual coding, or that no one has done this. Where this repository compares with other work, it says "among the papers we collected" (57 papers, structured reading, not a systematic review). An oracle is a diagnostic ceiling only.
+
+Status of the four original hypotheses on the subsets run (selected subsets, single runs; absence of a proven gain here is not proof of no effect on the full benchmarks):
+
+| ID | Claim | What the subsets showed |
+|---|---|---|
+| H1 | Memory improves identity preservation | Not supported: V1 minus V0 is -0.95 (MeViS) and -0.44 (Long-RVOS), intervals include zero; Ref-DAVIS17 50.97 against 50.48 (no-regression only; about 90% of that gain from five expressions) |
+| H2 | Coherence score identifies unreliable tracking | Not supported: detection AUROC 0.458 (MeViS), 0.552 (Long-RVOS), 0.56 (Ref-DAVIS17), near chance |
+| H3 | Event-driven calls cut VLM cost without losing quality | Cost side shown on Ref-DAVIS17 only (76 against 3,923 calls, about 52x fewer). Quality: J&F 50.58 is within 0.10 of the no-VLM V0 (50.48) and 0.39 below V2 (50.97); no accuracy gain. On MeViS and Long-RVOS the VLM ran on one video per dataset (examples, not rates) |
+| H4 | Memory-grounded re-ID improves recovery | Not supported: Ref-DAVIS17 V4-memory 50.87 and V4-vlm 50.86 against V2 50.97; Long-RVOS V4-memory is -1.47 against V0, mostly one video (see known limits) |
 
 ## Problem
 
 Given a video and a sentence such as *"the boy in the red shirt"*, produce a pixel mask of that target in every frame. The target may be occluded, leave the frame, come back, or stand among look-alike distractors.
 
-Existing tracking and segmentation models propagate masks well but accumulate **identity drift**: the tracker's memory is written from its own predictions, so a slip onto a distractor reinforces itself, and nothing inside the model notices. Running a vision-language model (VLM) on every frame fixes this but is far too expensive. Every LLM/VLM-based R-VOS system to date reasons on a fixed schedule chosen before propagation begins (one pivot frame, one key segment) and never detects that propagation has since failed.
+Existing tracking and segmentation models propagate masks well but accumulate **identity drift**: the tracker's memory is written from its own predictions, so a slip onto a distractor reinforces itself, and nothing inside the model notices. Running a vision-language model (VLM) on every frame fixes this but is far too expensive. Among the LLM/VLM-based R-VOS systems we read, the ones that reason do so on a fixed schedule chosen before propagation begins (one pivot frame, one key segment), and none of those we read checks whether propagation has since failed.
 
 ## Approach
 
@@ -24,7 +45,7 @@ Three frozen models (no training, no fine-tuning) plus control logic between the
 | SAM 2 | Box to mask, and mask propagation through the video |
 | VLM (API) | Adjudicates between candidates; never produces pixels |
 
-Four contributions sit on top of the backbones:
+Four components sit on top of the backbones (the design; whether each helps is what the results sections below test):
 
 1. **Semantic-Temporal Target Memory (STTM):** a bounded store of the target's identity with six fields: semantic, appearance, motion, spatial, context, reliability. Writes are gated on track validity.
 2. **Tracklet Coherence Score (TCS):** a cheap per-frame score `c_t = w1*mask_affinity + w2*motion + w3*appearance + w4*semantic`, read from cached embeddings so it needs no VLM call. Bands: HIGH continue, MEDIUM monitor, LOW recover.
@@ -161,6 +182,7 @@ All numbers in this section are on **selected subsets, single runs** (no seeds t
 |---|---|---|---|
 | MeViS valid_u (official split with public masks), single-target sentences only | 12 | 213 | 10,744 |
 | Long-RVOS valid (official split), one sentence per type (static, dynamic, hybrid) per video | 11 | 33 | 12,474 |
+| Ref-YouTube-VOS 50-video slice. Label, use exactly: "Reserved subset from the training split - not official validation" | 50 | 176 | 4,916 (10-video VLM subset: 976) |
 
 Subsets, budgets and hash seeds were fixed in `baseline_v0/TASK6_PLAN.md` (Amendments 2 to 5) before any model ran on them. Real Gemini calls (V3, V4-vlm) ran on **one video per dataset** (Amendment 5, at most 40 planned calls), so VLM findings are examples, not rates.
 
@@ -172,7 +194,18 @@ Subsets, budgets and hash seeds were fixed in `baseline_v0/TASK6_PLAN.md` (Amend
 4. **Memory, passive TCS and memory re-ID gave no J&F gain** on these subsets (V1 minus V0: MeViS -0.95, Long-RVOS -0.44, intervals include zero) and cost about +21 to +54% inference time (peak memory about 0.7 to 0.8 GB for V0, about 1.4 GB for V2, about 1.7 GB for V4).
 5. **Passive TCS is not a failure detector here:** detection AUROC 0.458 (MeViS) and 0.552 (Long-RVOS), not separable from chance.
 
+6. **Ref-YouTube-VOS slice (not official validation):** 61 of 176 sentences (34.7%) have a first-object grounding failure by the sentence-level taxonomy. On the 10-video VLM subset (40 real calls against 976 tracked frames) V3 is -0.03 and V4-vlm is -0.55 J&F against V2 (differences under about 1 J&F are noise). The overlap of this slice with SAM 2's own training data is possible and not verified.
+
+**Reading the V3 and V4 rows on Long-RVOS.** About 70 to 76% of the gap of V3 and V4-memory against V0 comes from one video (f6f82de62a); against V2 the V3 gap of -1.36 is entirely that video (leave-one-video-out gives 0.00; `cmp_longrvos_results_v3_gemini_events_abstain_vs_results_v2_passive.txt`). On MeViS, two videos (945c47a50243, ee6855dcefee) carry about 96% of the A3-5 gain, although the sign of A3-5 minus A0 holds in every leave-one-video-out recount on both datasets (Amendment 8).
+
 **Known limits.** One run per setting; subsets chosen by a fixed hash rule; the wrong-pick coding (71 MeViS rows) was done manually by one coder and its independent blind re-code is not finished, so it is not reported as validated; MeViS 125 vs 127 failure-run count and leave-one-video-out recounts are open; the V3 and V4-vlm rows are one-video examples. A first run of the TCS failure-prediction tool on Long-RVOS had a frame-name bug; its output is kept as `tcs_fp_longrvos_INVALID_wrong_frame_names.*` and must not be cited.
+
+**Open validation items (CPU only, no new GPU or Gemini runs needed).**
+- Independent blind re-code of the 19 wrong-pick rows by a second coder; agreement and kappa are computed after that. Until then the wrong-pick coding is not reported as validated.
+- 20 MeViS and 4 Long-RVOS wrong picks land on objects with no sentence in the subset; the explanation (objects present only in multi-target or unchosen sentences) comes from the builder code and still needs a data check.
+- MeViS 125 against 127 failure-run count; leave-one-video-out recount without video 329909730c21 (62% of later MeViS runs); V3 and V4-memory intervals without f6f82de62a.
+- Whether the saved candidate list is sorted by detector score (the meaning of "top-1").
+- Literature: some full-text checks (Cutie, VISA, ViLLa) and number conflicts (VISA, ReferDINO) are open, so no "first" or "no one has done this" claim is made.
 
 **Reproducibility.** Every analysis tool is in `baseline_v0/tools/`. The rule was to commit each tool before its numbers; there are exceptions: the A3 selection tool (commit `a56072f`) came after its outputs, and for a few analysis tools the output and the commit fall in the same minute or the output is about a minute earlier (listed in the evidence register, kept outside the repo). MD5 of 30 configs, 65 tools and the pipeline files: `baseline_v0/results/task6/analysis/md5_manifest_20261107.txt` and `md5_pipeline_20261107.txt` (they show the current file content, not content at run time). One tool copy differs between the repo and the run folders: `render_cases.py` (case pictures only, no scores). Plan and rule changes: Amendments 1 to 9 in `baseline_v0/TASK6_PLAN.md`.
 
@@ -275,7 +308,7 @@ Definitions used in `failure_analysis.csv`: an **ID drift event** is IoU on the 
 | MeViS | Motion and temporal language reasoning |
 | Long-RVOS | Occlusion, disappearance, reappearance, recovery (where H1, H2, H4 are decided) |
 
-Reporting rule: every number in a results table comes from the full Ref-DAVIS17 val split. The frozen `smoke` (6 videos) and `ablation` (15 videos) subsets exist only to speed up the inner loop and are stratified from ground-truth masks toward identity loss and recovery.
+Reporting rule: V0 to V4 numbers in the Ref-DAVIS17 tables come from the full Ref-DAVIS17 val split. Every Task 6 number comes from a labelled subset (MeViS valid_u subset, Long-RVOS valid subset, or the Ref-YouTube-VOS training-split slice) and a single run. The frozen `smoke` (6 videos) and `ablation` (15 videos) subsets exist only to speed up the inner loop and are stratified from ground-truth masks toward identity loss and recovery.
 
 ## Literature
 
@@ -283,4 +316,4 @@ Reporting rule: every number in a results table comes from the full Ref-DAVIS17 
 
 ## Compute constraints
 
-Development runs on a 4 GB RTX 2050 under WSL2. This shapes the design: no two large models co-resident, SAM 2 tiny only, an API-based VLM, and disk-cached stages. Full Long-RVOS runs and the V5 always-on comparison are planned for Kaggle T4 GPUs.
+Development runs on a 4 GB RTX 2050 under WSL2. This shapes the design: no two large models co-resident, SAM 2 tiny only, an API-based VLM, and disk-cached stages. V5 (VLM on every frame) and V6 (VLM once per clip) were planned and have not been run; full Long-RVOS runs and the V5 always-on comparison were planned for Kaggle T4 GPUs.
